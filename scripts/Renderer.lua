@@ -45,16 +45,75 @@ Renderer.COLORS = {
 Renderer.cameraX = 0
 Renderer.cameraY = 0
 Renderer.scale = 1.0
+-- 地图像素包围盒（拖动边界限制）
+Renderer.mapMinX = 0
+Renderer.mapMaxX = 0
+Renderer.mapMinY = 0
+Renderer.mapMaxY = 0
+
+--- 计算整张地图的像素包围盒
+--- @param state table GameState
+function Renderer.ComputeBounds(state)
+    local minX, maxX = math.huge, -math.huge
+    local minY, maxY = math.huge, -math.huge
+    local margin = HexGrid.HEX_SIZE * 1.2
+    for key, tile in pairs(state.map.tiles) do
+        local px, py = HexGrid.AxialToPixel(tile.q, tile.r)
+        if px < minX then minX = px end
+        if px > maxX then maxX = px end
+        if py < minY then minY = py end
+        if py > maxY then maxY = py end
+    end
+    Renderer.mapMinX = minX - margin
+    Renderer.mapMaxX = maxX + margin
+    Renderer.mapMinY = minY - margin
+    Renderer.mapMaxY = maxY + margin
+end
 
 --- 初始化渲染器
 --- @param screenW number 屏幕宽
 --- @param screenH number 屏幕高
-function Renderer.Init(screenW, screenH)
-    -- 计算地图居中所需的偏移
-    -- 矩形地图中心：q=0 列的中间行 r≈6
-    local centerPx, centerPy = HexGrid.AxialToPixel(0, 6)
+--- @param state table|nil GameState（用于计算地图边界和初始镜头）
+function Renderer.Init(screenW, screenH, state)
+    if state then Renderer.ComputeBounds(state) end
+    -- 初始镜头对准玩家基地（下方），与参考图一致：玩家在屏幕中下部
+    local baseQ, baseR = 0, 6
+    if state and state.map then
+        baseQ, baseR = state.map.playerBase[1], state.map.playerBase[2]
+    end
+    local centerPx, centerPy = HexGrid.AxialToPixel(baseQ, baseR)
     Renderer.cameraX = screenW / 2 - centerPx
-    Renderer.cameraY = screenH / 2 - centerPy
+    Renderer.cameraY = screenH * 0.62 - centerPy
+    Renderer.ClampCamera(screenW, screenH)
+end
+
+--- 设置摄像头并做边界限制
+function Renderer.SetCamera(x, y, screenW, screenH)
+    Renderer.cameraX = x
+    Renderer.cameraY = y
+    Renderer.ClampCamera(screenW, screenH)
+end
+
+--- 限制摄像头，使地图始终覆盖屏幕（地图比屏幕大时）
+function Renderer.ClampCamera(screenW, screenH)
+    local mapW = Renderer.mapMaxX - Renderer.mapMinX
+    local mapH = Renderer.mapMaxY - Renderer.mapMinY
+    if mapW <= screenW then
+        Renderer.cameraX = screenW / 2 - (Renderer.mapMinX + mapW / 2)
+    else
+        local minCamX = screenW - Renderer.mapMaxX
+        local maxCamX = -Renderer.mapMinX
+        if Renderer.cameraX < minCamX then Renderer.cameraX = minCamX end
+        if Renderer.cameraX > maxCamX then Renderer.cameraX = maxCamX end
+    end
+    if mapH <= screenH then
+        Renderer.cameraY = screenH / 2 - (Renderer.mapMinY + mapH / 2)
+    else
+        local minCamY = screenH - Renderer.mapMaxY
+        local maxCamY = -Renderer.mapMinY
+        if Renderer.cameraY < minCamY then Renderer.cameraY = minCamY end
+        if Renderer.cameraY > maxCamY then Renderer.cameraY = maxCamY end
+    end
 end
 
 --- 渲染整个游戏画面

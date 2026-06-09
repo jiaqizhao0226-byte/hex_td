@@ -28,6 +28,31 @@ local dpr = 1.0
 -- 生命周期
 -- ============================================================================
 
+--- 计算让整张地图刚好一屏装下的格子半径
+--- AxialToPixel 对 size 线性，故先用 size=1 求地图原始范围，再按屏幕缩放
+--- @param state table GameState
+--- @param sw number 逻辑屏宽
+--- @param sh number 逻辑屏高
+--- @return number hexSize
+function ComputeFitHexSize(state, sw, sh)
+    local minX, maxX = math.huge, -math.huge
+    local minY, maxY = math.huge, -math.huge
+    local persp = HexGrid.PERSPECTIVE_Y
+    for key, tile in pairs(state.map.tiles) do
+        local px = 1.5 * tile.q
+        local py = (math.sqrt(3) / 2 * tile.q + math.sqrt(3) * tile.r) * persp
+        if px < minX then minX = px end
+        if px > maxX then maxX = px end
+        if py < minY then minY = py end
+        if py > maxY then maxY = py end
+    end
+    local rawW = (maxX - minX) + 2.4  -- 两侧各约 1.2*size 留白
+    local rawH = (maxY - minY) + 2.4
+    local sizeByW = (sw * 0.96) / rawW
+    local sizeByH = (sh * 0.88) / rawH  -- 纵向留余量给 HUD
+    return math.max(18, math.floor(math.min(sizeByW, sizeByH)))
+end
+
 function Start()
     SampleStart()
 
@@ -38,12 +63,6 @@ function Start()
 
     print("=== Hex Clash ===")
     print("Screen: " .. screenW .. "x" .. screenH .. " DPR: " .. dpr)
-
-    -- 初始化六边形网格（根据屏幕大小调整格子尺寸）
-    local logicalW = screenW / dpr
-    local hexSize = math.floor(logicalW / 14)  -- 约 7 列 hex，每个 ~2*size 宽
-    HexGrid.Init(hexSize)
-    print("Hex size: " .. hexSize)
 
     -- 初始化 NanoVG 上下文（游戏地图层）
     nvgCtx = nvgCreate(1)
@@ -57,11 +76,16 @@ function Start()
         print("ERROR: Failed to load font")
     end
 
-    -- 初始化游戏状态
+    -- 初始化游戏状态（会创建地图，供自适应缩放使用）
     gameState = GameState.New()
 
+    -- 自适应格子大小：保证开局整张地图（含双方基地）一屏可见
+    local hexSize = ComputeFitHexSize(gameState, screenW / dpr, screenH / dpr)
+    HexGrid.Init(hexSize)
+    print("Hex size: " .. hexSize)
+
     -- 初始化渲染器
-    Renderer.Init(screenW / dpr, screenH / dpr)
+    Renderer.Init(screenW / dpr, screenH / dpr, gameState)
 
     -- 初始化 UI 系统（HUD 层）
     InitHUD()
@@ -70,7 +94,11 @@ function Start()
     SubscribeToEvent(nvgCtx, "NanoVGRender", "HandleNanoVGRender")
     SubscribeToEvent("Update", "HandleUpdate")
     SubscribeToEvent("MouseButtonDown", "HandleMouseDown")
+    SubscribeToEvent("MouseButtonUp", "HandleMouseUp")
+    SubscribeToEvent("MouseMove", "HandleMouseMove")
     SubscribeToEvent("TouchBegin", "HandleTouchBegin")
+    SubscribeToEvent("TouchMove", "HandleTouchMove")
+    SubscribeToEvent("TouchEnd", "HandleTouchEnd")
 
     SampleInitMouseMode(MM_FREE)
     print("=== Game Initialized ===")
@@ -360,7 +388,9 @@ end
 --- 重新开始游戏
 function RestartGame()
     gameState = GameState.New()
-    Renderer.Init(screenW / dpr, screenH / dpr)
+    local hexSize = ComputeFitHexSize(gameState, screenW / dpr, screenH / dpr)
+    HexGrid.Init(hexSize)
+    Renderer.Init(screenW / dpr, screenH / dpr, gameState)
     AI.thinkTimer = 2.0
 
     local root = UI.GetRoot()
@@ -389,39 +419,86 @@ function HandleNanoVGRender(eventType, eventData)
 end
 
 -- ============================================================================
--- 输入处理
+-- 输入处理：区分「点击购买」与「拖动平移摄像头」
 -- ============================================================================
+
+local dragging = false
+local dragMoved = false
+local dragStartX = 0
+local dragStartY = 0
+local camStartX = 0
+local camStartY = 0
+local DRAG_THRESHOLD = 6  -- 像素，超过视为拖动而非点击
+
+local function BeginDrag(x, y)
+    dragging = true
+    dragMoved = false
+    dragStartX = x
+    dragStartY = y
+    camStartX = Renderer.cameraX
+    camStartY = Renderer.cameraY
+end
+
+local function MoveDrag(x, y)
+    if not dragging then return end
+    local dx = x - dragStartX
+    local dy = y - dragStartY
+    if math.abs(dx) > DRAG_THRESHOLD or math.abs(dy) > DRAG_THRESHOLD then
+        dragMoved = true
+    end
+    Renderer.SetCamera(camStartX + dx, camStartY + dy, screenW / dpr, screenH / dpr)
+end
+
+local function EndDrag(x, y)
+    if not dragging then return end
+    dragging = false
+    if not dragMoved then
+        HandleGameClick(x, y)  -- 没怎么移动 → 视为点击购买
+    end
+end
 
 ---@param eventType string
 ---@param eventData MouseButtonDownEventData
 function HandleMouseDown(eventType, eventData)
     if not gameState or gameState.gameOver then return end
-
     local button = eventData["Button"]:GetInt()
     if button ~= MOUSEB_LEFT then return end
+    BeginDrag(eventData["X"]:GetInt() / dpr, eventData["Y"]:GetInt() / dpr)
+end
 
-    local mx = eventData["X"]:GetInt()
-    local my = eventData["Y"]:GetInt()
+---@param eventType string
+---@param eventData MouseMoveEventData
+function HandleMouseMove(eventType, eventData)
+    if not gameState or gameState.gameOver then return end
+    MoveDrag(eventData["X"]:GetInt() / dpr, eventData["Y"]:GetInt() / dpr)
+end
 
-    -- 转换为逻辑坐标
-    local logicalX = mx / dpr
-    local logicalY = my / dpr
-
-    HandleGameClick(logicalX, logicalY)
+---@param eventType string
+---@param eventData MouseButtonUpEventData
+function HandleMouseUp(eventType, eventData)
+    if not gameState or gameState.gameOver then return end
+    EndDrag(eventData["X"]:GetInt() / dpr, eventData["Y"]:GetInt() / dpr)
 end
 
 ---@param eventType string
 ---@param eventData TouchBeginEventData
 function HandleTouchBegin(eventType, eventData)
     if not gameState or gameState.gameOver then return end
+    BeginDrag(eventData["X"]:GetInt() / dpr, eventData["Y"]:GetInt() / dpr)
+end
 
-    local tx = eventData["X"]:GetInt()
-    local ty = eventData["Y"]:GetInt()
+---@param eventType string
+---@param eventData TouchMoveEventData
+function HandleTouchMove(eventType, eventData)
+    if not gameState or gameState.gameOver then return end
+    MoveDrag(eventData["X"]:GetInt() / dpr, eventData["Y"]:GetInt() / dpr)
+end
 
-    local logicalX = tx / dpr
-    local logicalY = ty / dpr
-
-    HandleGameClick(logicalX, logicalY)
+---@param eventType string
+---@param eventData TouchEndEventData
+function HandleTouchEnd(eventType, eventData)
+    if not gameState or gameState.gameOver then return end
+    EndDrag(eventData["X"]:GetInt() / dpr, eventData["Y"]:GetInt() / dpr)
 end
 
 --- 处理游戏点击（购买节点）
